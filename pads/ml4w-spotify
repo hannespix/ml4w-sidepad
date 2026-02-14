@@ -1,0 +1,5 @@
+# Sidepad configuration for Spotify (using spotify-launcher)
+SIDEPAD_APP="spotify-launcher"
+SIDEPAD_CLASS="spotify"
+SIDEPAD_OPTIONS="--width 1000"
+

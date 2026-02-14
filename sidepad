@@ -1,0 +1,564 @@
+#!/usr/bin/env bash
+#    _____    __                 __
+#   / __(_)__/ /__ ___  ___ ____/ /
+#  _\ \/ / _  / -_) _ \/ _ `/ _  / 
+# /___/_/\_,_/\__/ .__/\_,_/\_,_/  
+#               /_/                
+# Main Script
+
+# --- Configuration ---
+WINDOW_CLASS="dotfiles-sidepad"
+HIDDEN_LEFT_GAP=10
+VISIBLE_LEFT_GAP=10
+TARGET_WIDTH=700
+TARGET_WIDTH_MAX=1000
+TARGET_WIDTH_STEP=600       # Increment by 600px each toggle
+BASE_TOP_GAP=10            # Base gap before scaling adjustment
+BASE_BOTTOM_GAP=10         # Base gap before scaling adjustment
+
+# --- Script Variables ---
+HIDE_REQUESTED=0
+
+# --- Help Function ---
+show_help() {
+    echo "Usage: $0 [options]"
+    echo "Please make sure that you're using the class only once."
+    echo "The window must be in floating mode."
+    echo ""
+    echo "Options:"
+    echo "  --class <name>         Override the window class (Default: $WINDOW_CLASS)"
+    echo "  --hidden-gap <px>      Override the hidden left gap (Default: $HIDDEN_LEFT_GAP)"
+    echo "  --visible-gap <px>     Override the visible left gap (Default: $VISIBLE_LEFT_GAP)"
+    echo "  --width <px>           Override the target width (Default: $TARGET_WIDTH)"
+    echo "  --width-max <px>       Override the maximum target width (Default: $TARGET_WIDTH_MAX)"
+    echo "  --top-gap <px>         Override the top gap (Default: $TOP_GAP)"
+    echo "  --bottom-gap <px>      Override the bottom gap (Default: $BOTTOM_GAP)"
+    echo "  --hide                 Force the window to the hidden state."
+    echo "  --kill                 Kills the running app with WINDOW_CLASS."
+    echo "  --test                 Test for running app with WINDOW_CLASS."
+    echo "  -h, --help             Display this help and exit"
+    exit 0
+}
+
+test_sidepad() {
+    if ! hyprctl clients -j | jq -e --arg class "$WINDOW_CLASS" '.[] | select(.class == $class)' > /dev/null; then
+        echo "1"
+        return 1
+    else
+        echo "0"
+        return 0
+    fi
+}
+
+init_sidepad() {
+    # Check if the window already exists, if not launch it
+    if ! hyprctl clients -j | jq -e --arg class "$WINDOW_CLASS" '.[] | select(.class == $class)' > /dev/null; then
+        if [[ "$WINDOW_CLASS" == "dotfiles-sidepad" ]]; then
+            eval "$1 --class $WINDOW_CLASS" &
+        else
+            eval "$1" &
+        fi
+        # Wait for the window to appear, with a timeout
+        for i in {1..50}; do # ~2 seconds timeout
+            if hyprctl clients -j | jq -e --arg class "$WINDOW_CLASS" '.[] | select(.class == $class)' > /dev/null; then
+                break
+            fi
+            sleep 0.1
+        done
+        
+        # Ensure window is in floating mode after launch
+        WINDOW_ADDRESS=$(hyprctl clients -j | jq -r --arg class "$WINDOW_CLASS" '.[] | select(.class == $class) | .address' | head -1)
+        if [ -n "$WINDOW_ADDRESS" ]; then
+            hyprctl dispatch togglefloating,address:$WINDOW_ADDRESS >/dev/null 2>&1
+        fi
+    fi
+}
+
+kill_sidepad() {
+    WINDOW_PID=$(hyprctl clients -j | jq -r --arg class "$WINDOW_CLASS" '.[] | select(.class == $class) | .pid')
+    if [ -n "$WINDOW_PID" ] && [ "$WINDOW_PID" -ne -1 ]; then
+        echo "Killing process with PID $WINDOW_PID for window class '$WINDOW_CLASS'."
+        kill "$WINDOW_PID"
+    else
+        echo "Error: Window with class '$WINDOW_CLASS' not found or has no valid PID." >&2
+    fi
+    sleep 1
+    exit 0
+}
+
+# --- Parse Command-line Options ---
+while [[ $# -gt 0 ]]; do
+    key="$1"
+    case $key in
+        --class)
+            WINDOW_CLASS="$2"
+            shift; shift
+        ;;
+
+        --hidden-gap)
+            HIDDEN_LEFT_GAP="$2"
+            shift; shift
+        ;;
+
+        --visible-gap)
+            VISIBLE_LEFT_GAP="$2"
+            shift; shift
+        ;;
+
+        --width)
+            TARGET_WIDTH="$2"
+            shift; shift
+        ;;
+
+        --width-max)
+            TARGET_WIDTH_MAX="$2"
+            shift; shift
+        ;;
+
+        --top-gap)
+            TOP_GAP="$2"
+            shift; shift
+        ;;
+
+        --bottom-gap)
+            BOTTOM_GAP="$2"
+            shift; shift
+        ;;
+
+        --hide)
+            HIDE_REQUESTED=1
+            shift
+        ;;
+
+        --test)
+            test_sidepad
+            exit 0
+        ;;
+
+        --kill)
+            kill_sidepad
+        ;;
+
+        --init)
+            SIDEPAD_APP="$2"
+            init_sidepad "$SIDEPAD_APP"
+            HIDE_REQUESTED=1
+            shift 2
+        ;;
+
+        -h|--help)
+            show_help
+        ;;
+
+        *)
+            # unknown option
+            shift
+        ;;
+    esac
+done
+
+# --- Get Window and Monitor Info ---
+WINDOW_INFO=$(hyprctl clients -j | jq --arg class "$WINDOW_CLASS" '.[] | select(.class == $class)')
+
+if [ -z "$WINDOW_INFO" ]; then
+    echo "Error: Window with class '$WINDOW_CLASS' not found. Is the window open?"
+    exit 1
+fi
+
+WINDOW_ADDRESS=$(echo "$WINDOW_INFO" | jq -r '.address')
+WINDOW_WORKSPACE=$(echo "$WINDOW_INFO" | jq -r '.workspace.id')
+WINDOW_WIDTH=$(echo "$WINDOW_INFO" | jq -r '.size[0]')
+WINDOW_HEIGHT=$(echo "$WINDOW_INFO" | jq -r '.size[1]')
+WINDOW_X=$(echo "$WINDOW_INFO" | jq -r '.at[0]')
+WINDOW_Y=$(echo "$WINDOW_INFO" | jq -r '.at[1]')
+WINDOW_MONITOR=$(echo "$WINDOW_INFO" | jq -r '.monitor')
+
+# Get the active workspace (where the user currently is)
+ACTIVE_WORKSPACE=$(hyprctl activeworkspace -j | jq -r '.id')
+
+# If the sidepad is on a different workspace, move it to the active workspace
+# and preserve its current size and position relative to the new monitor
+if [ "$WINDOW_WORKSPACE" != "$ACTIVE_WORKSPACE" ]; then
+    echo ":: Sidepad ist auf Workspace $WINDOW_WORKSPACE, verschiebe zu aktivem Workspace $ACTIVE_WORKSPACE"
+    
+    # Get old monitor info to calculate relative position/size
+    OLD_MONITOR_INFO=$(hyprctl monitors -j | jq -r --arg mon "$WINDOW_MONITOR" '.[] | select(.id == ($mon | tonumber))')
+    OLD_MONITOR_SCALE=$(echo "$OLD_MONITOR_INFO" | jq -r '.scale')
+    OLD_MONITOR_WIDTH=$(echo "$OLD_MONITOR_INFO" | jq -r '.width')
+    OLD_MONITOR_X=$(echo "$OLD_MONITOR_INFO" | jq -r '.x')
+    OLD_EFFECTIVE_WIDTH=$(awk "BEGIN {printf \"%.0f\", $OLD_MONITOR_WIDTH / $OLD_MONITOR_SCALE}")
+    
+    # Calculate relative width as fraction of effective monitor width
+    # This will help us determine which stage the window is in
+    RELATIVE_WIDTH=$(( WINDOW_WIDTH * 100 / OLD_EFFECTIVE_WIDTH ))
+    
+    # Determine current stage based on relative width
+    if (( RELATIVE_WIDTH <= 35 )); then
+        PRESERVED_STAGE=1  # ~1/3
+    elif (( RELATIVE_WIDTH <= 55 )); then
+        PRESERVED_STAGE=2  # ~1/2
+    elif (( RELATIVE_WIDTH <= 75 )); then
+        PRESERVED_STAGE=3  # ~2/3
+    else
+        PRESERVED_STAGE=4  # max width
+    fi
+    
+    # Calculate relative X position (how far from left edge of monitor)
+    RELATIVE_X=$(( WINDOW_X - OLD_MONITOR_X ))
+    
+    # Move window to new workspace
+    hyprctl dispatch movetoworkspace "$ACTIVE_WORKSPACE",address:$WINDOW_ADDRESS >/dev/null 2>&1
+    # Wait a moment for the window to move
+    sleep 0.2
+    
+    # Refresh window info after moving to new workspace
+    WINDOW_INFO=$(hyprctl clients -j | jq --arg class "$WINDOW_CLASS" '.[] | select(.class == $class)')
+    WINDOW_ADDRESS=$(echo "$WINDOW_INFO" | jq -r '.address')
+    WINDOW_MONITOR=$(echo "$WINDOW_INFO" | jq -r '.monitor')
+    
+    # Get new monitor info (will be updated below, but we need it now)
+    NEW_MONITOR_INFO=$(hyprctl monitors -j | jq -r --arg mon "$WINDOW_MONITOR" '.[] | select(.id == ($mon | tonumber))')
+    NEW_MONITOR_SCALE=$(echo "$NEW_MONITOR_INFO" | jq -r '.scale')
+    NEW_MONITOR_WIDTH=$(echo "$NEW_MONITOR_INFO" | jq -r '.width')
+    NEW_MONITOR_X=$(echo "$NEW_MONITOR_INFO" | jq -r '.x')
+    NEW_MONITOR_Y=$(echo "$NEW_MONITOR_INFO" | jq -r '.y')
+    NEW_MONITOR_HEIGHT=$(echo "$NEW_MONITOR_INFO" | jq -r '.height')
+    NEW_EFFECTIVE_WIDTH=$(awk "BEGIN {printf \"%.0f\", $NEW_MONITOR_WIDTH / $NEW_MONITOR_SCALE}")
+    NEW_EFFECTIVE_HEIGHT=$(awk "BEGIN {printf \"%.0f\", $NEW_MONITOR_HEIGHT / $NEW_MONITOR_SCALE}")
+    
+    # Get Waybar info for new monitor
+    NEW_WAYBAR_INFO=$(hyprctl layers -j | jq -r --arg mon "$(echo "$NEW_MONITOR_INFO" | jq -r '.name')" '.[$mon].levels."2"[]? | select(.namespace == "waybar")')
+    if [ -n "$NEW_WAYBAR_INFO" ]; then
+        NEW_WAYBAR_Y=$(echo "$NEW_WAYBAR_INFO" | jq -r '.y')
+        NEW_WAYBAR_HEIGHT=$(echo "$NEW_WAYBAR_INFO" | jq -r '.h')
+        NEW_WAYBAR_BOTTOM=$(( NEW_WAYBAR_Y + NEW_WAYBAR_HEIGHT ))
+    else
+        NEW_WAYBAR_BOTTOM=$NEW_MONITOR_Y
+    fi
+    
+    # Calculate preserved size based on stage
+    NEW_VISIBLE_LEFT_GAP_SCALED=$(awk "BEGIN {printf \"%.0f\", $VISIBLE_LEFT_GAP * $NEW_MONITOR_SCALE}")
+    NEW_BASE_TOP_GAP_SCALED=$(awk "BEGIN {printf \"%.0f\", $BASE_TOP_GAP * $NEW_MONITOR_SCALE}")
+    NEW_BOTTOM_GAP=$(awk "BEGIN {printf \"%.0f\", $BASE_BOTTOM_GAP * $NEW_MONITOR_SCALE}")
+    
+    case $PRESERVED_STAGE in
+        1)
+            PRESERVED_WIDTH=$(( NEW_EFFECTIVE_WIDTH / 3 ))
+            ;;
+        2)
+            PRESERVED_WIDTH=$(( NEW_EFFECTIVE_WIDTH / 2 ))
+            ;;
+        3)
+            PRESERVED_WIDTH=$(( NEW_EFFECTIVE_WIDTH * 2 / 3 ))
+            ;;
+        4)
+            PRESERVED_WIDTH=$(( NEW_EFFECTIVE_WIDTH - (NEW_VISIBLE_LEFT_GAP_SCALED * 2) ))
+            ;;
+    esac
+    
+    # Determine which side to position on (based on old relative position)
+    # If window was on the left side of old monitor, keep it on left
+    OLD_MONITOR_CENTER=$(( OLD_MONITOR_X + OLD_EFFECTIVE_WIDTH / 2 ))
+    if (( WINDOW_X < OLD_MONITOR_CENTER )); then
+        # Was on left side
+        NEW_TARGET_X=$(( NEW_MONITOR_X + NEW_VISIBLE_LEFT_GAP_SCALED ))
+    else
+        # Was on right side
+        NEW_TARGET_X=$(( NEW_MONITOR_X + NEW_EFFECTIVE_WIDTH - PRESERVED_WIDTH - NEW_VISIBLE_LEFT_GAP_SCALED ))
+    fi
+    
+    # Calculate preserved height
+    NEW_ACTUAL_TOP_Y=$(( NEW_WAYBAR_BOTTOM + NEW_BASE_TOP_GAP_SCALED ))
+    NEW_MONITOR_BOTTOM=$(( NEW_MONITOR_Y + NEW_EFFECTIVE_HEIGHT ))
+    PRESERVED_HEIGHT=$(( NEW_MONITOR_BOTTOM - NEW_ACTUAL_TOP_Y - NEW_BOTTOM_GAP ))
+    
+    # Ensure window is floating
+    hyprctl dispatch togglefloating,address:$WINDOW_ADDRESS >/dev/null 2>&1
+    
+    # Get current window position after move
+    WINDOW_INFO=$(hyprctl clients -j | jq --arg class "$WINDOW_CLASS" '.[] | select(.class == $class)')
+    WINDOW_X=$(echo "$WINDOW_INFO" | jq -r '.at[0]')
+    WINDOW_Y=$(echo "$WINDOW_INFO" | jq -r '.at[1]')
+    WINDOW_WIDTH=$(echo "$WINDOW_INFO" | jq -r '.size[0]')
+    WINDOW_HEIGHT=$(echo "$WINDOW_INFO" | jq -r '.size[1]')
+    
+    # Calculate moves needed
+    WIDTH_CHANGE=$(( PRESERVED_WIDTH - WINDOW_WIDTH ))
+    HEIGHT_CHANGE=$(( PRESERVED_HEIGHT - WINDOW_HEIGHT ))
+    X_MOVE=$(( NEW_TARGET_X - WINDOW_X ))
+    Y_MOVE=$(( NEW_ACTUAL_TOP_Y - WINDOW_Y ))
+    
+    # Apply preserved size and position
+    hyprctl --batch "dispatch resizewindowpixel $WIDTH_CHANGE $HEIGHT_CHANGE,address:$WINDOW_ADDRESS; dispatch movewindowpixel $X_MOVE $Y_MOVE,address:$WINDOW_ADDRESS"
+    
+    echo ":: Größe und Position beibehalten: Stage $PRESERVED_STAGE, Breite=$PRESERVED_WIDTH, Höhe=$PRESERVED_HEIGHT"
+    
+    # Refresh window info one more time after positioning
+    WINDOW_INFO=$(hyprctl clients -j | jq --arg class "$WINDOW_CLASS" '.[] | select(.class == $class)')
+    WINDOW_X=$(echo "$WINDOW_INFO" | jq -r '.at[0]')
+    WINDOW_Y=$(echo "$WINDOW_INFO" | jq -r '.at[1]')
+    WINDOW_WIDTH=$(echo "$WINDOW_INFO" | jq -r '.size[0]')
+    WINDOW_HEIGHT=$(echo "$WINDOW_INFO" | jq -r '.size[1]')
+    WINDOW_MONITOR=$(echo "$WINDOW_INFO" | jq -r '.monitor')
+fi
+
+# Get the actual monitor where the window is located, not the focused one
+MONITOR_INFO=$(hyprctl monitors -j | jq -r --arg mon "$WINDOW_MONITOR" '.[] | select(.id == ($mon | tonumber))')
+MONITOR_HEIGHT=$(echo "$MONITOR_INFO" | jq -r '.height')
+MONITOR_WIDTH=$(echo "$MONITOR_INFO" | jq -r '.width')
+MONITOR_X=$(echo "$MONITOR_INFO" | jq -r '.x')
+MONITOR_Y=$(echo "$MONITOR_INFO" | jq -r '.y')
+MONITOR_SCALE=$(echo "$MONITOR_INFO" | jq -r '.scale')
+
+# Calculate effective monitor dimensions (considering scale)
+EFFECTIVE_HEIGHT=$(awk "BEGIN {printf \"%.0f\", $MONITOR_HEIGHT / $MONITOR_SCALE}")
+EFFECTIVE_WIDTH=$(awk "BEGIN {printf \"%.0f\", $MONITOR_WIDTH / $MONITOR_SCALE}")
+
+# Get Waybar information for this monitor
+WAYBAR_INFO=$(hyprctl layers -j | jq -r --arg mon "$(echo "$MONITOR_INFO" | jq -r '.name')" '.[$mon].levels."2"[]? | select(.namespace == "waybar")')
+if [ -n "$WAYBAR_INFO" ]; then
+    WAYBAR_Y=$(echo "$WAYBAR_INFO" | jq -r '.y')
+    WAYBAR_HEIGHT=$(echo "$WAYBAR_INFO" | jq -r '.h')
+    WAYBAR_BOTTOM=$(( WAYBAR_Y + WAYBAR_HEIGHT ))
+    echo ":: Waybar gefunden: Y=$WAYBAR_Y, Höhe=$WAYBAR_HEIGHT, Unterkante=$WAYBAR_BOTTOM"
+else
+    # Fallback: Keine Waybar gefunden, verwende Monitor-Oberkante
+    WAYBAR_BOTTOM=$MONITOR_Y
+    echo ":: Keine Waybar gefunden, verwende Monitor-Oberkante"
+fi
+
+# Adjust gaps based on monitor scale
+# Higher scale = higher resolution, so we need proportionally larger gaps
+BASE_TOP_GAP_SCALED=$(awk "BEGIN {printf \"%.0f\", $BASE_TOP_GAP * $MONITOR_SCALE}")
+BOTTOM_GAP=$(awk "BEGIN {printf \"%.0f\", $BASE_BOTTOM_GAP * $MONITOR_SCALE}")
+VISIBLE_LEFT_GAP_SCALED=$(awk "BEGIN {printf \"%.0f\", $VISIBLE_LEFT_GAP * $MONITOR_SCALE}")
+HIDDEN_LEFT_GAP_SCALED=$(awk "BEGIN {printf \"%.0f\", $HIDDEN_LEFT_GAP * $MONITOR_SCALE}")
+
+# Calculate actual top position: Start from waybar bottom + scaled gap
+ACTUAL_TOP_Y=$(( WAYBAR_BOTTOM + BASE_TOP_GAP_SCALED ))
+
+# For height calculation, we need to know how much space is available
+# Available space = Monitor bottom - Actual top position - Bottom gap
+MONITOR_BOTTOM=$(( MONITOR_Y + EFFECTIVE_HEIGHT ))
+AVAILABLE_HEIGHT=$(( MONITOR_BOTTOM - ACTUAL_TOP_Y - BOTTOM_GAP ))
+
+echo ":: Waybar-basierte Berechnung: Actual TOP_Y=$ACTUAL_TOP_Y, Available Height=$AVAILABLE_HEIGHT"
+echo ":: Scale-adjusted gaps: TOP_GAP=$BASE_TOP_GAP_SCALED, BOTTOM_GAP=$BOTTOM_GAP, LEFT_GAP=$VISIBLE_LEFT_GAP_SCALED (scale: $MONITOR_SCALE)"
+
+# Determine if this is the leftmost or rightmost monitor
+ALL_MONITORS=$(hyprctl monitors -j)
+MIN_X=$(echo "$ALL_MONITORS" | jq -r 'min_by(.x) | .x')
+MAX_X=$(echo "$ALL_MONITORS" | jq -r 'max_by(.x) | .x')
+
+# Decide which side to hide: left for leftmost monitor, right for rightmost
+if (( MONITOR_X == MIN_X )); then
+    HIDE_SIDE="left"
+    echo ":: Monitor is on the LEFT edge - hiding to the left"
+elif (( MONITOR_X == MAX_X )); then
+    HIDE_SIDE="right"
+    echo ":: Monitor is on the RIGHT edge - hiding to the right"
+else
+    # Middle monitor - default to left
+    HIDE_SIDE="left"
+    echo ":: Monitor is in the MIDDLE - hiding to the left (default)"
+fi
+
+echo ":: Window at monitor $WINDOW_MONITOR: ${MONITOR_WIDTH}x${MONITOR_HEIGHT} @ scale $MONITOR_SCALE (effective: ${EFFECTIVE_WIDTH}x${EFFECTIVE_HEIGHT})"
+echo ":: Monitor offset: x=$MONITOR_X, y=$MONITOR_Y"
+
+# --- Main Logic ---
+
+# Case 1: --hide flag is used, unconditionally hide the window.
+if [[ "$HIDE_REQUESTED" -eq 1 ]]; then
+    # Calculate position relative to monitor
+    RELATIVE_X=$(( WINDOW_X - MONITOR_X ))
+    
+    # Ensure window is floating before moving
+    hyprctl dispatch togglefloating,address:$WINDOW_ADDRESS >/dev/null 2>&1
+    
+    # Check if window is in visible range
+    if (( RELATIVE_X >= 0 && RELATIVE_X < EFFECTIVE_WIDTH )); then
+        echo "--- Hiding window (--hide) ---"
+        
+        # Calculate target hidden position based on which side to hide
+        if [[ "$HIDE_SIDE" == "left" ]]; then
+            # Hide to the left (off-screen to the left) - move completely off all monitors
+            # Use minimum X of all monitors minus window width to ensure it's completely hidden
+            TARGET_HIDDEN_X=$(( MIN_X - WINDOW_WIDTH ))
+        else
+            # Hide to the right (off-screen to the right) - move completely off all monitors
+            # Calculate maximum right edge of all monitors
+            # Find the rightmost monitor and calculate its effective right edge
+            RIGHTMOST_MONITOR=$(echo "$ALL_MONITORS" | jq -r 'max_by(.x)')
+            RIGHTMOST_X=$(echo "$RIGHTMOST_MONITOR" | jq -r '.x')
+            RIGHTMOST_WIDTH=$(echo "$RIGHTMOST_MONITOR" | jq -r '.width')
+            RIGHTMOST_SCALE=$(echo "$RIGHTMOST_MONITOR" | jq -r '.scale')
+            # Calculate effective width (accounting for scale)
+            RIGHTMOST_EFFECTIVE_WIDTH=$(awk "BEGIN {printf \"%.0f\", $RIGHTMOST_WIDTH / $RIGHTMOST_SCALE}")
+            # Calculate the right edge of the rightmost monitor
+            MAX_RIGHT_EDGE=$(( RIGHTMOST_X + RIGHTMOST_EFFECTIVE_WIDTH ))
+            # Move window completely to the right of all monitors
+            TARGET_HIDDEN_X=$MAX_RIGHT_EDGE
+        fi
+        
+        PIXELS_TO_MOVE_X=$(( TARGET_HIDDEN_X - WINDOW_X ))
+        # When hiding, keep the current window size (don't resize)
+        # Some apps like Spotify have minimum size constraints
+        TARGET_Y=$ACTUAL_TOP_Y
+        PIXELS_TO_MOVE_Y=$(( TARGET_Y - WINDOW_Y ))
+        # No size change when hiding - just move the window off-screen
+        WIDTH_CHANGE=0
+        HEIGHT_CHANGE=0
+
+        hyprctl --batch "dispatch movewindowpixel $PIXELS_TO_MOVE_X $PIXELS_TO_MOVE_Y,address:$WINDOW_ADDRESS"
+        echo "Operation completed."
+    else
+        echo "Window is already hidden."
+    fi
+    exit 0
+fi
+
+# Case 2: Window is hidden, so show it.
+RELATIVE_X=$(( WINDOW_X - MONITOR_X ))
+WINDOW_RIGHT=$(( WINDOW_X + WINDOW_WIDTH ))
+MONITOR_RIGHT=$(( MONITOR_X + EFFECTIVE_WIDTH ))
+
+# Check if window is actually hidden (either left or right of monitor)
+# Hidden if: start is before monitor OR window is mostly off-screen
+# For better detection, check if most of the window is visible
+VISIBLE_WIDTH=0
+if (( WINDOW_X < MONITOR_X )); then
+    # Window starts before monitor - partially visible on right
+    VISIBLE_WIDTH=$(( WINDOW_RIGHT - MONITOR_X ))
+    if (( VISIBLE_WIDTH < 0 )); then
+        VISIBLE_WIDTH=0
+    fi
+elif (( WINDOW_RIGHT > MONITOR_RIGHT )); then
+    # Window ends after monitor - partially visible on left
+    VISIBLE_WIDTH=$(( MONITOR_RIGHT - WINDOW_X ))
+    if (( VISIBLE_WIDTH < 0 )); then
+        VISIBLE_WIDTH=0
+    fi
+else
+    # Window is completely within monitor
+    VISIBLE_WIDTH=$WINDOW_WIDTH
+fi
+
+# Window is hidden if less than 50% is visible OR completely outside monitor bounds
+IS_HIDDEN=0
+if (( VISIBLE_WIDTH < WINDOW_WIDTH / 2 )); then
+    IS_HIDDEN=1
+fi
+# Also consider window hidden if completely outside monitor bounds
+if (( WINDOW_X + WINDOW_WIDTH < MONITOR_X || WINDOW_X > MONITOR_X + EFFECTIVE_WIDTH )); then
+    IS_HIDDEN=1
+fi
+
+if (( IS_HIDDEN == 1 )); then
+    echo "--- Showing window (Stage 1: 1/3 screen width) ---"
+    
+    # Always start with Stage 1 (1/3 screen width) when opening
+    STAGE_1_WIDTH=$(( EFFECTIVE_WIDTH / 3 ))
+    NEW_WIDTH=$STAGE_1_WIDTH
+    
+    # Calculate target visible position based on which side it's hidden
+    if [[ "$HIDE_SIDE" == "left" ]]; then
+        # Show from left
+        TARGET_VISIBLE_X=$(( MONITOR_X + VISIBLE_LEFT_GAP_SCALED ))
+    else
+        # Show from right
+        TARGET_VISIBLE_X=$(( MONITOR_X + EFFECTIVE_WIDTH - NEW_WIDTH - VISIBLE_LEFT_GAP_SCALED ))
+    fi
+    
+    PIXELS_TO_MOVE_X=$(( TARGET_VISIBLE_X - WINDOW_X ))
+    WIDTH_CHANGE=$(( NEW_WIDTH - WINDOW_WIDTH ))
+    TARGET_Y=$ACTUAL_TOP_Y
+    PIXELS_TO_MOVE_Y=$(( TARGET_Y - WINDOW_Y ))
+    TARGET_HEIGHT=$AVAILABLE_HEIGHT
+    HEIGHT_CHANGE=$(( TARGET_HEIGHT - WINDOW_HEIGHT ))
+
+    hyprctl --batch "dispatch resizewindowpixel $WIDTH_CHANGE $HEIGHT_CHANGE,address:$WINDOW_ADDRESS; dispatch movewindowpixel $PIXELS_TO_MOVE_X $PIXELS_TO_MOVE_Y,address:$WINDOW_ADDRESS"
+    echo "Operation completed."
+    exit 0
+
+# Case 3: Window is visible, so cycle through width stages
+else
+    # Define width stages as fractions of effective monitor width
+    STAGE_1_WIDTH=$(( EFFECTIVE_WIDTH / 3 ))      # 1/3 screen width
+    STAGE_2_WIDTH=$(( EFFECTIVE_WIDTH / 2 ))      # 1/2 screen width
+    STAGE_3_WIDTH=$(( EFFECTIVE_WIDTH * 2 / 3 ))  # 2/3 screen width
+    STAGE_4_WIDTH=$(( EFFECTIVE_WIDTH - (VISIBLE_LEFT_GAP_SCALED * 2) ))  # Max width with gaps (like monocle view)
+    
+    # Tolerance for width comparison (50px)
+    TOLERANCE=50
+    
+    # Determine current stage based on window width
+    CURRENT_STAGE=0
+    if (( WINDOW_WIDTH <= STAGE_1_WIDTH + TOLERANCE && WINDOW_WIDTH >= STAGE_1_WIDTH - TOLERANCE )); then
+        CURRENT_STAGE=1
+    elif (( WINDOW_WIDTH <= STAGE_2_WIDTH + TOLERANCE && WINDOW_WIDTH >= STAGE_2_WIDTH - TOLERANCE )); then
+        CURRENT_STAGE=2
+    elif (( WINDOW_WIDTH <= STAGE_3_WIDTH + TOLERANCE && WINDOW_WIDTH >= STAGE_3_WIDTH - TOLERANCE )); then
+        CURRENT_STAGE=3
+    elif (( WINDOW_WIDTH >= STAGE_4_WIDTH - TOLERANCE )); then
+        CURRENT_STAGE=4
+    else
+        # Window width doesn't match any stage, default to stage 1
+        CURRENT_STAGE=1
+    fi
+    
+    # Determine next stage (cycle: 1 -> 2 -> 3 -> 4 -> 1 -> 2 -> ...)
+    if (( CURRENT_STAGE == 1 )); then
+        NEXT_STAGE=2
+        NEW_WIDTH=$STAGE_2_WIDTH
+        echo "--- Expanding to Stage 2 (1/2 screen width: $NEW_WIDTH px) ---"
+    elif (( CURRENT_STAGE == 2 )); then
+        NEXT_STAGE=3
+        NEW_WIDTH=$STAGE_3_WIDTH
+        echo "--- Expanding to Stage 3 (2/3 screen width: $NEW_WIDTH px) ---"
+    elif (( CURRENT_STAGE == 3 )); then
+        NEXT_STAGE=4
+        # Stage 4: Maximum width with gaps (like monocle tiling view)
+        NEW_WIDTH=$STAGE_4_WIDTH
+        echo "--- Expanding to Stage 4 (Max width with gaps: $NEW_WIDTH px) ---"
+    elif (( CURRENT_STAGE == 4 )); then
+        # Cycle back to Stage 1 after Stage 4
+        NEXT_STAGE=1
+        NEW_WIDTH=$STAGE_1_WIDTH
+        echo "--- Cycling back to Stage 1 (1/3 screen width: $NEW_WIDTH px) ---"
+    else
+        # Default to stage 1
+        NEXT_STAGE=1
+        NEW_WIDTH=$STAGE_1_WIDTH
+        echo "--- Setting to Stage 1 (1/3 screen width: $NEW_WIDTH px) ---"
+    fi
+    
+    # Calculate position based on which side
+    # All stages (including stage 4) use normal gaps (respect waybar, like monocle view)
+    if [[ "$HIDE_SIDE" == "right" ]]; then
+        # Right monitor: Keep RIGHT edge fixed, grow LEFT
+        if (( NEXT_STAGE == 4 )); then
+            # Stage 4: Maximum width from left edge with gap
+            TARGET_X=$(( MONITOR_X + VISIBLE_LEFT_GAP_SCALED ))
+        else
+            TARGET_RIGHT=$(( MONITOR_X + EFFECTIVE_WIDTH - VISIBLE_LEFT_GAP_SCALED ))
+            TARGET_X=$(( TARGET_RIGHT - NEW_WIDTH ))
+        fi
+        PIXELS_TO_MOVE_X=$(( TARGET_X - WINDOW_X ))
+    else
+        # Left monitor: Keep LEFT edge fixed, grow RIGHT
+        TARGET_X=$(( MONITOR_X + VISIBLE_LEFT_GAP_SCALED ))
+        PIXELS_TO_MOVE_X=$(( TARGET_X - WINDOW_X ))
+    fi
+    
+    # All stages use normal gaps (respect waybar, like monocle tiling view)
+    TARGET_Y=$ACTUAL_TOP_Y
+    TARGET_HEIGHT=$AVAILABLE_HEIGHT
+    
+    HEIGHT_CHANGE=$(( TARGET_HEIGHT - WINDOW_HEIGHT ))
+    PIXELS_TO_MOVE_Y=$(( TARGET_Y - WINDOW_Y ))
+    WIDTH_CHANGE=$(( NEW_WIDTH - WINDOW_WIDTH ))
+    
+    hyprctl --batch "dispatch resizewindowpixel $WIDTH_CHANGE $HEIGHT_CHANGE,address:$WINDOW_ADDRESS; dispatch movewindowpixel $PIXELS_TO_MOVE_X $PIXELS_TO_MOVE_Y,address:$WINDOW_ADDRESS"
+    echo "Operation completed."
+fi
